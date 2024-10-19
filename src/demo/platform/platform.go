@@ -8,14 +8,15 @@ type Msg_[Message any] struct {
 	Message Message
 }
 
-type Program[Init any, Update any, Subs any] struct {
-	Init   Init
-	Update Update
-	Subs   Subs
+type Program[Msg any, Model any] struct {
+	Init   func(flags any) (Model, Cmd[Msg])
+	Update func(Msg, Model) (Model, Cmd[Msg])
+	Subs   func(Model) []Sub[Msg]
 }
 
-type Cmd[Msg any] func()
-type Sub[Msg any] func()
+type Cmd[Msg any] func() []Msg
+
+type Sub[Msg any] func() Msg
 
 func NewMsg[Message any](message Message) Msg_[Message] {
 	return Msg_[Message]{Message: message}
@@ -29,12 +30,12 @@ func NewProgram[
 	Model Model_[State],
 	Init func(flags any) (Model, Cmd[Msg]),
 	Update func(Msg, Model) (Model, Cmd[Msg]),
-	Subs func(Model) Sub[Msg]](
+	Subs func(Model) []Sub[Msg]](
 	// Func Args
 	init Init,
 	update Update,
-	subs Subs) Program[Init, Update, Subs] {
-	return Program[Init, Update, Subs]{
+	subs Subs) Program[Msg, Model] {
+	return Program[Msg, Model]{
 		Init:   init,
 		Update: update,
 		Subs:   subs,

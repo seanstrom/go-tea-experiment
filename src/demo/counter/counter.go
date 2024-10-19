@@ -1,16 +1,20 @@
 package counter
 
-import . "demo/platform"
+import (
+	"demo/platform"
+	. "demo/platform"
+	"time"
+)
 
 type CounterState struct {
 	Count int
 }
 
-type CounterMessageTag int
+type CounterMessageTag string
 
 const (
-	Increment CounterMessageTag = iota
-	Decrement
+	Increment CounterMessageTag = "increment"
+	Decrement CounterMessageTag = "decrement"
 )
 
 type CounterMessage struct {
@@ -28,7 +32,10 @@ func Init(flags any) (CounterModel, Cmd[CounterMsg]) {
 	model := CounterModel{
 		State: CounterState{Count: 0},
 	}
-	return model, nil
+	return model, func() []CounterMsg {
+		time.Sleep(time.Second)
+		return []CounterMsg{platform.NewMsg(CounterIncrement())}
+	}
 }
 
 func Update(msg CounterMsg, model CounterModel) (CounterModel, Cmd[CounterMsg]) {
@@ -41,6 +48,15 @@ func Update(msg CounterMsg, model CounterModel) (CounterModel, Cmd[CounterMsg]) 
 	return model, nil
 }
 
-func Subs(model CounterModel) Sub[CounterMsg] {
+func Subs(model CounterModel) []Sub[CounterMsg] {
+	if model.State.Count == 2 {
+		return []Sub[CounterMsg]{
+			func() CounterMsg {
+				time.Sleep(time.Second * 3)
+				return platform.NewMsg(CounterIncrement())
+			},
+		}
+	}
+
 	return nil
 }
