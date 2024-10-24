@@ -25,20 +25,23 @@ type Reactor[Msg any, Model any] struct {
 	program  Program[Msg, Model]
 	queue    *sync.WaitGroup
 	handlers *conc.WaitGroup
+	running  bool
 }
 
 func (reactor *Reactor[Msg, Model]) Send(msg Msg) {
-	reactor.queue.Add(1)
-	reactor.inbox <- msg
+	if reactor.running {
+		reactor.queue.Add(1)
+		reactor.inbox <- msg
+	}
 }
 
-func (reactor *Reactor[Msg, Model]) React(handler func(reactor Actor[Msg, Model], model Model, cmds Cmd[Msg], subs []Sub[Msg])) {
+func (reactor *Reactor[Msg, Model]) React(effector Effector[Msg, Model]) {
 	for reaction := range reactor.outbox {
 		fmt.Println("reaction")
 		fmt.Printf("model: %+v\n", reaction.Model)
 		subs := reactor.program.Subs(reaction.Model)
 		reactor.handlers.Go(func() {
-			handler(reactor, reaction.Model, reaction.Cmds, subs)
+			effector(reactor, reaction.Model, reaction.Cmds, subs)
 			reactor.queue.Done()
 		})
 	}
@@ -55,31 +58,79 @@ func (reactor *Reactor[Msg, Model]) Update(msg Msg) {
 
 func (reactor *Reactor[Msg, Model]) Init() {
 	model, cmds := reactor.program.Init(nil)
+	reactor.running = true
 	reactor.model = model
+	reactor.queue.Add(1)
 	reactor.outbox <- Reaction[Msg, Model]{
 		Model: model,
 		Cmds:  cmds,
 	}
 }
 
-func (reactor *Reactor[Msg, Model]) Start() {
-	reactor.Init()
-	for msg := range reactor.inbox {
-		reactor.Update(msg)
-	}
+type Effector[Msg any, Model any] func(
+	actor Actor[Msg, Model],
+	model Model,
+	cmd Cmd[Msg],
+	subs []Sub[Msg])
 
+func NewEffector[Msg any, Model any]() Effector[Msg, Model] {
+	var effector Effector[Msg, Model] = func(actor Actor[Msg, Model], model Model, cmd Cmd[Msg], subs []Sub[Msg]) {
+		tasks := conc.NewWaitGroup()
+		defer tasks.Wait()
+
+		if subs != nil {
+			for _, sub := range subs {
+				tasks.Go(func() {
+					msg := sub()
+					actor.Send(msg)
+				})
+			}
+		}
+
+		if cmd != nil {
+			tasks.Go(func() {
+				msgs := cmd()
+				for _, msg := range msgs {
+					actor.Send(msg)
+				}
+			})
+		}
+	}
+	return effector
+}
+
+func (reactor *Reactor[Msg, Model]) Start() chan interface{} {
+	var boot sync.WaitGroup
+	boot.Add(2)
+	ready := make(chan interface{})
+	reactor.Init()
+	go func() {
+		boot.Done()
+		for msg := range reactor.inbox {
+			reactor.Update(msg)
+		}
+	}()
+	go func() {
+		boot.Done()
+		reactor.React(NewEffector[Msg, Model]())
+	}()
+	go func() {
+		boot.Wait()
+		ready <- nil
+	}()
+	return ready
 }
 
 func (reactor *Reactor[Msg, Model]) Stop() {
 	reactor.queue.Wait()
 	reactor.handlers.Wait()
+	reactor.running = false
 	close(reactor.inbox)
 	close(reactor.outbox)
 }
 
 func NewReactor[Msg any, Model any](program Program[Msg, Model]) Reactor[Msg, Model] {
 	var queue sync.WaitGroup
-	queue.Add(1)
 	handlers := conc.NewWaitGroup()
 	reactor := Reactor[Msg, Model]{
 		program:  program,
@@ -91,50 +142,16 @@ func NewReactor[Msg any, Model any](program Program[Msg, Model]) Reactor[Msg, Mo
 	return reactor
 }
 
-func handleEffects(
-	actor Actor[counter.CounterMsg, counter.CounterModel],
-	model counter.CounterModel,
-	cmd Cmd[counter.CounterMsg],
-	subs []Sub[counter.CounterMsg]) {
-	tasks := conc.NewWaitGroup()
-	defer tasks.Wait()
-
-	if subs != nil {
-		for _, sub := range subs {
-			tasks.Go(func() {
-				msg := sub()
-				actor.Send(msg)
-			})
-		}
-	}
-
-	if cmd != nil {
-		tasks.Go(func() {
-			msgs := cmd()
-			for _, msg := range msgs {
-				actor.Send(msg)
-			}
-		})
-	}
-}
-
 func demoCounter() {
 	program := NewProgram(counter.Init, counter.Update, counter.Subs)
 	counterReactor := NewReactor(program)
 	defer counterReactor.Stop()
-
-	go func() {
-		counterReactor.Start()
-	}()
-
-	go func() {
-		counterReactor.React(handleEffects)
-	}()
-
-	go func() {
+	ready := counterReactor.Start()
+	select {
+	case <-ready:
 		msg := NewMsg(counter.CounterIncrement())
 		counterReactor.Send(msg)
-	}()
+	}
 }
 
 func main() {
