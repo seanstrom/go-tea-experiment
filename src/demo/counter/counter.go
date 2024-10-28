@@ -1,6 +1,7 @@
 package counter
 
 import (
+	"context"
 	"demo/platform"
 	. "demo/platform"
 	"time"
@@ -32,9 +33,13 @@ func Init(flags any) (CounterModel, Cmd[CounterMsg]) {
 	model := CounterModel{
 		State: CounterState{Count: 0},
 	}
-	return model, func() []CounterMsg {
-		time.Sleep(time.Second)
-		return []CounterMsg{platform.NewMsg(CounterIncrement())}
+	return model, func(ctx context.Context) []CounterMsg {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(time.Second):
+			return []CounterMsg{platform.NewMsg(CounterIncrement())}
+		}
 	}
 }
 
@@ -51,9 +56,9 @@ func Update(msg CounterMsg, model CounterModel) (CounterModel, Cmd[CounterMsg]) 
 func Subs(model CounterModel) []Sub[CounterMsg] {
 	if model.State.Count == 2 {
 		return []Sub[CounterMsg]{
-			func() CounterMsg {
-				time.Sleep(time.Second * 3)
-				return platform.NewMsg(CounterIncrement())
+			func(ctx context.Context) []CounterMsg {
+				time.Sleep(time.Second * 5)
+				return []CounterMsg{platform.NewMsg(CounterIncrement())}
 			},
 		}
 	}

@@ -1,5 +1,7 @@
 package platform
 
+import "context"
+
 type Model_[State any] struct {
 	State State
 }
@@ -14,9 +16,9 @@ type Program[Msg any, Model any] struct {
 	Subs   func(Model) []Sub[Msg]
 }
 
-type Cmd[Msg any] func() []Msg
+type Cmd[Msg any] func(context.Context) []Msg
 
-type Sub[Msg any] func() Msg
+type Sub[Msg any] func(context.Context) []Msg
 
 func NewMsg[Message any](message Message) Msg_[Message] {
 	return Msg_[Message]{Message: message}

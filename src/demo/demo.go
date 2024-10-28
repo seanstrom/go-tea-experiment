@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"demo/counter"
 	. "demo/platform"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/sourcegraph/conc"
+	"github.com/sourcegraph/conc/pool"
 )
 
 type Actor[Msg any, Model any] interface {
@@ -18,14 +21,41 @@ type Reaction[Msg any, Model any] struct {
 	Cmds  Cmd[Msg]
 }
 
+type ReactorQueue struct {
+	count     int
+	waitGroup *sync.WaitGroup
+}
+
+func (queue *ReactorQueue) Add(amount int) {
+	queue.count += amount
+	queue.waitGroup.Add(amount)
+}
+
+func (queue *ReactorQueue) Done() {
+	queue.count -= 1
+	queue.waitGroup.Done()
+}
+
+func (queue *ReactorQueue) Clear() {
+	for range queue.count {
+		queue.Done()
+	}
+}
+
+func (queue *ReactorQueue) Wait() {
+	queue.waitGroup.Wait()
+}
+
 type Reactor[Msg any, Model any] struct {
 	model    Model
 	inbox    chan Msg
 	outbox   chan Reaction[Msg, Model]
 	program  Program[Msg, Model]
-	queue    *sync.WaitGroup
+	queue    *ReactorQueue
 	handlers *conc.WaitGroup
 	running  bool
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 func (reactor *Reactor[Msg, Model]) Send(msg Msg) {
@@ -36,15 +66,29 @@ func (reactor *Reactor[Msg, Model]) Send(msg Msg) {
 }
 
 func (reactor *Reactor[Msg, Model]) React(effector Effector[Msg, Model]) {
-	for reaction := range reactor.outbox {
-		fmt.Println("reaction")
-		fmt.Printf("model: %+v\n", reaction.Model)
-		subs := reactor.program.Subs(reaction.Model)
-		reactor.handlers.Go(func() {
-			effector(reactor, reaction.Model, reaction.Cmds, subs)
-			reactor.queue.Done()
-		})
+	for {
+		select {
+		case <-reactor.ctx.Done():
+		case reaction := <-reactor.outbox:
+			fmt.Println("reaction")
+			fmt.Printf("model: %+v\n", reaction.Model)
+			subs := reactor.program.Subs(reaction.Model)
+			reactor.handlers.Go(func() {
+				effector(reactor.ctx, reactor, reaction.Model, reaction.Cmds, subs)
+				select {
+				case <-reactor.ctx.Done():
+				default:
+					reactor.queue.Done()
+				}
+			})
+		}
 	}
+}
+
+func (reactor *Reactor[Msg, Model]) Cancel() {
+	reactor.cancel()
+	reactor.queue.Clear()
+	reactor.running = false
 }
 
 func (reactor *Reactor[Msg, Model]) Update(msg Msg) {
@@ -68,31 +112,45 @@ func (reactor *Reactor[Msg, Model]) Init() {
 }
 
 type Effector[Msg any, Model any] func(
+	ctx context.Context,
 	actor Actor[Msg, Model],
 	model Model,
 	cmd Cmd[Msg],
 	subs []Sub[Msg])
 
 func NewEffector[Msg any, Model any]() Effector[Msg, Model] {
-	var effector Effector[Msg, Model] = func(actor Actor[Msg, Model], model Model, cmd Cmd[Msg], subs []Sub[Msg]) {
-		tasks := conc.NewWaitGroup()
+	var effector Effector[Msg, Model] = func(ctx context.Context, actor Actor[Msg, Model], model Model, cmd Cmd[Msg], subs []Sub[Msg]) {
+		tasks := pool.New().WithContext(ctx)
 		defer tasks.Wait()
 
 		if subs != nil {
 			for _, sub := range subs {
-				tasks.Go(func() {
-					msg := sub()
-					actor.Send(msg)
+				tasks.Go(func(ctx context.Context) error {
+					finished := make(chan any)
+					go func() {
+						msgs := sub(ctx)
+						for _, msg := range msgs {
+							actor.Send(msg)
+						}
+						finished <- nil
+					}()
+
+					select {
+					case <-ctx.Done():
+					case <-finished:
+					}
+					return nil
 				})
 			}
 		}
 
 		if cmd != nil {
-			tasks.Go(func() {
-				msgs := cmd()
+			tasks.Go(func(ctx context.Context) error {
+				msgs := cmd(ctx)
 				for _, msg := range msgs {
 					actor.Send(msg)
 				}
+				return nil
 			})
 		}
 	}
@@ -106,8 +164,13 @@ func (reactor *Reactor[Msg, Model]) Start() chan interface{} {
 	reactor.Init()
 	go func() {
 		boot.Done()
-		for msg := range reactor.inbox {
-			reactor.Update(msg)
+		for {
+			select {
+			case <-reactor.ctx.Done():
+			case msg := <-reactor.inbox:
+				fmt.Printf("%+v\n", msg)
+				reactor.Update(msg)
+			}
 		}
 	}()
 	go func() {
@@ -130,9 +193,13 @@ func (reactor *Reactor[Msg, Model]) Stop() {
 }
 
 func NewReactor[Msg any, Model any](program Program[Msg, Model]) Reactor[Msg, Model] {
-	var queue sync.WaitGroup
+	var waitGroup sync.WaitGroup
 	handlers := conc.NewWaitGroup()
+	queue := ReactorQueue{count: 0, waitGroup: &waitGroup}
+	ctx, cancel := context.WithCancel(context.Background())
 	reactor := Reactor[Msg, Model]{
+		ctx:      ctx,
+		cancel:   cancel,
 		program:  program,
 		queue:    &queue,
 		handlers: handlers,
@@ -145,12 +212,16 @@ func NewReactor[Msg any, Model any](program Program[Msg, Model]) Reactor[Msg, Mo
 func demoCounter() {
 	program := NewProgram(counter.Init, counter.Update, counter.Subs)
 	counterReactor := NewReactor(program)
-	defer counterReactor.Stop()
+
 	ready := counterReactor.Start()
+	defer counterReactor.Stop()
+
 	select {
 	case <-ready:
 		msg := NewMsg(counter.CounterIncrement())
 		counterReactor.Send(msg)
+		time.Sleep(time.Second)
+		counterReactor.Cancel()
 	}
 }
 
